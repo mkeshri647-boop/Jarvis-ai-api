@@ -1,0 +1,21 @@
+Ab `main.py` banane ke baad agli file banate hain.
+
+Step 2: `requirements.txt` banao
+
+* `jarvis-ai-api` repository mein wapas jao.
+
+* Add file → Create new file dabao.
+
+* Filename mein `requirements.txt` likho.
+
+* Neeche code box mein ye 3 lines paste karo:
+
+```text
+fastapi
+uvicorn[standard]
+groq
+```
+
+5\. Commit changes dabao.
+
+Ho jaaye to bas “Ho gaya” likhna.
