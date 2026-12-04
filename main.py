@@ -56,3 +56,4 @@ def chat(data: ChatRequest):
 
     except Exception:
         raise HTTPException(502, "AI service temporarily unavailable")
+        
