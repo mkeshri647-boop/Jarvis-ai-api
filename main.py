@@ -1,11 +1,15 @@
 
 import os
 import json
+import logging
 import urllib.request
 import urllib.error
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("JARVIS")
 
 app = FastAPI(title="JARVIS AI API")
 
@@ -26,8 +30,10 @@ API_KEYS = {
 
 
 def get_system_prompt(language):
+    language = (language or "hi").lower()
+
     reply_language = (
-        "Hindi" if language.lower().startswith("hi")
+        "Hindi" if language.startswith("hi")
         else "English"
     )
 
@@ -37,8 +43,8 @@ def get_system_prompt(language):
         "Be helpful, clear and concise. "
         "Address the user as Boss when natural. "
         "If asked the user's name, answer ML AMIT. "
-        "Never claim that you performed a phone action "
-        "unless the action was actually performed."
+        "Never claim to perform phone actions unless they "
+        "were actually performed."
     )
 
 
@@ -69,13 +75,31 @@ def post_json(url, headers, payload):
             "utf-8",
             errors="ignore"
         )
+
+        # Log provider error, never log API keys.
+        logger.error(
+            "Provider HTTP error %s: %s",
+            error.code,
+            error_body[:1000]
+        )
+
         raise RuntimeError(
-            "Provider HTTP error: " + str(error.code)
+            "HTTP " + str(error.code) + ": " + error_body[:500]
+        ) from error
+
+    except urllib.error.URLError as error:
+        logger.error(
+            "Provider connection error: %s",
+            str(error.reason)
+        )
+        raise RuntimeError(
+            "Connection error: " + str(error.reason)
         ) from error
 
     except Exception as error:
+        logger.exception("Provider request error")
         raise RuntimeError(
-            "Provider connection failed"
+            "Request error: " + str(error)
         ) from error
 
 
@@ -83,7 +107,7 @@ def ask_groq(message, language):
     api_key = os.getenv("GROQ_API_KEY")
 
     if not api_key:
-        raise RuntimeError("Groq key missing")
+        raise RuntimeError("GROQ_API_KEY is missing")
 
     model = os.getenv(
         "GROQ_MODEL",
@@ -111,10 +135,17 @@ def ask_groq(message, language):
         }
     )
 
-    reply = result["choices"][0]["message"]["content"]
+    choices = result.get("choices", [])
+
+    if not choices:
+        raise RuntimeError("Groq returned no choices")
+
+    reply = choices[0].get(
+        "message", {}
+    ).get("content")
 
     if not reply:
-        raise RuntimeError("Empty Groq response")
+        raise RuntimeError("Groq returned an empty reply")
 
     return reply, model
 
@@ -123,7 +154,7 @@ def ask_gemini(message, language):
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
-        raise RuntimeError("Gemini key missing")
+        raise RuntimeError("GEMINI_API_KEY is missing")
 
     model = os.getenv(
         "GEMINI_MODEL",
@@ -163,7 +194,10 @@ def ask_gemini(message, language):
     candidates = result.get("candidates", [])
 
     if not candidates:
-        raise RuntimeError("Gemini returned no candidates")
+        raise RuntimeError(
+            "Gemini returned no candidates: "
+            + str(result.get("promptFeedback", {}))
+        )
 
     parts = candidates[0].get(
         "content", {}
@@ -175,7 +209,7 @@ def ask_gemini(message, language):
     )
 
     if not reply:
-        raise RuntimeError("Empty Gemini response")
+        raise RuntimeError("Gemini returned an empty reply")
 
     return reply, model
 
@@ -184,7 +218,7 @@ def ask_claude(message, language):
     api_key = os.getenv("ANTHROPIC_API_KEY")
 
     if not api_key:
-        raise RuntimeError("Claude key missing")
+        raise RuntimeError("ANTHROPIC_API_KEY is missing")
 
     model = os.getenv(
         "CLAUDE_MODEL",
@@ -217,7 +251,7 @@ def ask_claude(message, language):
     )
 
     if not reply:
-        raise RuntimeError("Empty Claude response")
+        raise RuntimeError("Claude returned an empty reply")
 
     return reply, model
 
@@ -241,14 +275,19 @@ def home():
 
 @app.get("/health")
 def health():
+    return {"status": "healthy"}
+
+
+@app.get("/providers")
+def providers():
     return {
-        "status": "healthy"
+        name: bool(os.getenv(env_name))
+        for name, env_name in API_KEYS.items()
     }
 
 
 @app.post("/chat")
 def chat(data: ChatRequest):
-
     message = data.message.strip()
 
     if not message:
@@ -257,7 +296,7 @@ def chat(data: ChatRequest):
             detail="Message is empty"
         )
 
-    selected = data.provider.strip().lower()
+    selected = (data.provider or "auto").strip().lower()
 
     # AUTOMATIC MODE
     if selected in ("auto", "automatic"):
@@ -273,11 +312,20 @@ def chat(data: ChatRequest):
                 detail="No AI provider is configured"
             )
 
+        errors = []
+
         for name in available:
             try:
+                logger.info("Trying provider: %s", name)
+
                 reply, model = PROVIDERS[name](
                     message,
                     data.language
+                )
+
+                logger.info(
+                    "Provider succeeded: %s",
+                    name
                 )
 
                 return {
@@ -286,12 +334,19 @@ def chat(data: ChatRequest):
                     "model": model
                 }
 
-            except Exception:
-                continue
+            except Exception as error:
+                logger.exception(
+                    "Provider failed: %s",
+                    name
+                )
+                errors.append(name + ": " + str(error)[:300])
 
         raise HTTPException(
             status_code=502,
-            detail="All configured AI providers failed"
+            detail={
+                "message": "All configured AI providers failed",
+                "errors": errors
+            }
         )
 
     # MANUAL MODE
@@ -302,6 +357,8 @@ def chat(data: ChatRequest):
         )
 
     try:
+        logger.info("Manual provider selected: %s", selected)
+
         reply, model = PROVIDERS[selected](
             message,
             data.language
@@ -313,8 +370,16 @@ def chat(data: ChatRequest):
             "model": model
         }
 
-    except Exception:
+    except Exception as error:
+        logger.exception(
+            "Manual provider failed: %s",
+            selected
+        )
+
         raise HTTPException(
             status_code=502,
-            detail=selected + " AI service failed"
+            detail={
+                "message": selected + " AI service failed",
+                "error": str(error)[:500]
+            }
         )
