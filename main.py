@@ -382,4 +382,5 @@ def chat(data: ChatRequest):
                 "message": selected + " AI service failed",
                 "error": str(error)[:500]
             }
-        )
+    )
+    
