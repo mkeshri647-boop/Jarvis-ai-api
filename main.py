@@ -2,8 +2,13 @@
 import os
 import json
 import logging
+import re
 import urllib.request
 import urllib.error
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+from email.utils import parsedate_to_datetime
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -29,7 +34,9 @@ API_KEYS = {
 }
 
 
-def get_system_prompt(language):
+# ---------------- SYSTEM PROMPT ----------------
+
+def get_system_prompt(language, news_mode=False):
     language = (language or "hi").lower()
 
     reply_language = (
@@ -37,7 +44,7 @@ def get_system_prompt(language):
         else "English"
     )
 
-    return (
+    prompt = (
         "You are JARVIS, an intelligent personal AI assistant. "
         "Reply naturally in " + reply_language + ". "
         "Be helpful, clear and concise. "
@@ -47,6 +54,22 @@ def get_system_prompt(language):
         "were actually performed."
     )
 
+    if news_mode:
+        prompt += (
+            " You are summarizing current news. "
+            "Use only the supplied news search results for "
+            "current factual claims. "
+            "Do not invent headlines, dates, events or sources. "
+            "If the results do not answer the question, say so. "
+            "Clearly distinguish confirmed information from "
+            "claims or developing reports. "
+            "Give a short, easy-to-understand summary."
+        )
+
+    return prompt
+
+
+# ---------------- HTTP REQUEST ----------------
 
 def post_json(url, headers, payload):
     body = json.dumps(payload).encode("utf-8")
@@ -56,15 +79,16 @@ def post_json(url, headers, payload):
         data=body,
         headers={
             **headers,
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            "User-Agent": "JARVIS-AI-Assistant/1.0",
+            "Accept": "application/json"
         },
         method="POST"
     )
 
     try:
         with urllib.request.urlopen(
-            request,
-            timeout=35
+            request, timeout=45
         ) as response:
             return json.loads(
                 response.read().decode("utf-8")
@@ -72,11 +96,9 @@ def post_json(url, headers, payload):
 
     except urllib.error.HTTPError as error:
         error_body = error.read().decode(
-            "utf-8",
-            errors="ignore"
+            "utf-8", errors="ignore"
         )
 
-        # Log provider error, never log API keys.
         logger.error(
             "Provider HTTP error %s: %s",
             error.code,
@@ -84,14 +106,11 @@ def post_json(url, headers, payload):
         )
 
         raise RuntimeError(
-            "HTTP " + str(error.code) + ": " + error_body[:500]
+            "HTTP " + str(error.code) +
+            ": " + error_body[:500]
         ) from error
 
     except urllib.error.URLError as error:
-        logger.error(
-            "Provider connection error: %s",
-            str(error.reason)
-        )
         raise RuntimeError(
             "Connection error: " + str(error.reason)
         ) from error
@@ -103,7 +122,130 @@ def post_json(url, headers, payload):
         ) from error
 
 
-def ask_groq(message, language):
+# ---------------- LIVE NEWS SEARCH ----------------
+
+def is_news_request(message):
+    text = message.lower()
+
+    keywords = [
+        "news", "khabar", "khabrein", "samachar",
+        "taaza khabar", "taja khabar",
+        "vartaman news", "current news",
+        "latest news", "breaking news",
+        "aaj ki news", "aaj ka samachar",
+        "today news", "abhi ki khabar",
+        "latest update", "current update"
+    ]
+
+    return any(word in text for word in keywords)
+
+
+def search_news(message):
+    text = message.lower()
+
+    generic_words = [
+        "aaj ki news", "aaj ki taaza khabar",
+        "taja khabar", "taaza khabar",
+        "latest news", "current news",
+        "breaking news", "today news",
+        "vartaman news", "samachar"
+    ]
+
+    if any(word in text for word in generic_words):
+        query = "India Bihar latest news"
+    else:
+        query = message
+
+    params = urllib.parse.urlencode({
+        "q": query,
+        "hl": "hi-IN",
+        "gl": "IN",
+        "ceid": "IN:hi"
+    })
+
+    url = (
+        "https://news.google.com/rss/search?"
+        + params
+    )
+
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 JARVIS-News/1.0",
+            "Accept": "application/rss+xml, application/xml"
+        }
+    )
+
+    try:
+        with urllib.request.urlopen(
+            request, timeout=20
+        ) as response:
+            xml_data = response.read()
+
+        root = ET.fromstring(xml_data)
+
+        articles = []
+
+        for item in root.findall(".//item")[:8]:
+            title = item.findtext("title", "").strip()
+            link = item.findtext("link", "").strip()
+            pub_date = item.findtext("pubDate", "").strip()
+
+            source_element = item.find("source")
+
+            source = (
+                source_element.text.strip()
+                if source_element is not None
+                and source_element.text
+                else "News source"
+            )
+
+            if pub_date:
+                try:
+                    date_obj = parsedate_to_datetime(pub_date)
+                    pub_date = date_obj.strftime(
+                        "%d %b %Y, %H:%M UTC"
+                    )
+                except Exception:
+                    pass
+
+            if title and link:
+                articles.append({
+                    "title": title,
+                    "source": source,
+                    "date": pub_date,
+                    "url": link
+                })
+
+        if not articles:
+            raise RuntimeError("No news articles found")
+
+        return articles
+
+    except Exception as error:
+        logger.exception("News search failed")
+        raise RuntimeError(
+            "Live news search failed: " + str(error)
+        ) from error
+
+
+def make_news_context(articles):
+    lines = []
+
+    for index, article in enumerate(articles, 1):
+        lines.append(
+            str(index) + ". " + article["title"] +
+            "\nSource: " + article["source"] +
+            "\nDate: " + article["date"] +
+            "\nLink: " + article["url"]
+        )
+
+    return "\n\n".join(lines)
+
+
+# ---------------- GROQ ----------------
+
+def ask_groq(message, language, news_context=None):
     api_key = os.getenv("GROQ_API_KEY")
 
     if not api_key:
@@ -113,6 +255,17 @@ def ask_groq(message, language):
         "GROQ_MODEL",
         "openai/gpt-oss-20b"
     )
+
+    system_prompt = get_system_prompt(
+        language, bool(news_context)
+    )
+
+    if news_context:
+        message = (
+            message +
+            "\n\nLIVE NEWS SEARCH RESULTS:\n" +
+            news_context
+        )
 
     result = post_json(
         "https://api.groq.com/openai/v1/chat/completions",
@@ -124,7 +277,7 @@ def ask_groq(message, language):
             "messages": [
                 {
                     "role": "system",
-                    "content": get_system_prompt(language)
+                    "content": system_prompt
                 },
                 {
                     "role": "user",
@@ -150,7 +303,9 @@ def ask_groq(message, language):
     return reply, model
 
 
-def ask_gemini(message, language):
+# ---------------- GEMINI ----------------
+
+def ask_gemini(message, language, news_context=None):
     api_key = os.getenv("GEMINI_API_KEY")
 
     if not api_key:
@@ -158,8 +313,20 @@ def ask_gemini(message, language):
 
     model = os.getenv(
         "GEMINI_MODEL",
-        "gemini-2.5-flash"
+        "gemini-3.5-flash-lite"
     )
+
+    model = model.removeprefix("models/")
+
+    system_prompt = get_system_prompt(
+        language, bool(news_context)
+    )
+
+    if news_context:
+        message += (
+            "\n\nLIVE NEWS SEARCH RESULTS:\n" +
+            news_context
+        )
 
     result = post_json(
         "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -170,18 +337,14 @@ def ask_gemini(message, language):
         {
             "systemInstruction": {
                 "parts": [
-                    {
-                        "text": get_system_prompt(language)
-                    }
+                    {"text": system_prompt}
                 ]
             },
             "contents": [
                 {
                     "role": "user",
                     "parts": [
-                        {
-                            "text": message
-                        }
+                        {"text": message}
                     ]
                 }
             ],
@@ -195,8 +358,8 @@ def ask_gemini(message, language):
 
     if not candidates:
         raise RuntimeError(
-            "Gemini returned no candidates: "
-            + str(result.get("promptFeedback", {}))
+            "Gemini returned no candidates: " +
+            str(result.get("promptFeedback", {}))
         )
 
     parts = candidates[0].get(
@@ -214,7 +377,9 @@ def ask_gemini(message, language):
     return reply, model
 
 
-def ask_claude(message, language):
+# ---------------- CLAUDE ----------------
+
+def ask_claude(message, language, news_context=None):
     api_key = os.getenv("ANTHROPIC_API_KEY")
 
     if not api_key:
@@ -222,8 +387,18 @@ def ask_claude(message, language):
 
     model = os.getenv(
         "CLAUDE_MODEL",
-        "claude-sonnet-5"
+        "claude-sonnet-4-5"
     )
+
+    system_prompt = get_system_prompt(
+        language, bool(news_context)
+    )
+
+    if news_context:
+        message += (
+            "\n\nLIVE NEWS SEARCH RESULTS:\n" +
+            news_context
+        )
 
     result = post_json(
         "https://api.anthropic.com/v1/messages",
@@ -234,7 +409,7 @@ def ask_claude(message, language):
         {
             "model": model,
             "max_tokens": 800,
-            "system": get_system_prompt(language),
+            "system": system_prompt,
             "messages": [
                 {
                     "role": "user",
@@ -256,6 +431,8 @@ def ask_claude(message, language):
     return reply, model
 
 
+# ---------------- PROVIDERS ----------------
+
 PROVIDERS = {
     "groq": ask_groq,
     "gemini": ask_gemini,
@@ -263,20 +440,27 @@ PROVIDERS = {
 }
 
 
+# ---------------- HOME ----------------
+
 @app.get("/")
 def home():
     return {
         "status": "online",
         "name": "JARVIS AI",
         "mode": "automatic and manual",
+        "news_search": "enabled",
         "providers": list(PROVIDERS.keys())
     }
 
+
+# ---------------- HEALTH ----------------
 
 @app.get("/health")
 def health():
     return {"status": "healthy"}
 
+
+# ---------------- PROVIDER STATUS ----------------
 
 @app.get("/providers")
 def providers():
@@ -285,6 +469,8 @@ def providers():
         for name, env_name in API_KEYS.items()
     }
 
+
+# ---------------- CHAT ----------------
 
 @app.post("/chat")
 def chat(data: ChatRequest):
@@ -296,11 +482,36 @@ def chat(data: ChatRequest):
             detail="Message is empty"
         )
 
-    selected = (data.provider or "auto").strip().lower()
+    selected = (
+        data.provider or "auto"
+    ).strip().lower()
+
+    # Search current news when requested.
+    news_articles = None
+    news_context = None
+
+    if is_news_request(message):
+        try:
+            logger.info("Searching live news")
+
+            news_articles = search_news(message)
+            news_context = make_news_context(
+                news_articles
+            )
+
+        except Exception as error:
+            logger.exception("Live news unavailable")
+
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "message": "Live news search is unavailable",
+                    "error": str(error)[:400]
+                }
+            )
 
     # AUTOMATIC MODE
     if selected in ("auto", "automatic"):
-
         available = [
             name for name in PROVIDER_ORDER
             if os.getenv(API_KEYS[name])
@@ -316,30 +527,32 @@ def chat(data: ChatRequest):
 
         for name in available:
             try:
-                logger.info("Trying provider: %s", name)
+                logger.info(
+                    "Trying provider: %s", name
+                )
 
                 reply, model = PROVIDERS[name](
                     message,
-                    data.language
-                )
-
-                logger.info(
-                    "Provider succeeded: %s",
-                    name
+                    data.language,
+                    news_context
                 )
 
                 return {
                     "reply": reply,
                     "provider": name,
-                    "model": model
+                    "model": model,
+                    "news_mode": bool(news_articles),
+                    "sources": news_articles or []
                 }
 
             except Exception as error:
                 logger.exception(
-                    "Provider failed: %s",
-                    name
+                    "Provider failed: %s", name
                 )
-                errors.append(name + ": " + str(error)[:300])
+
+                errors.append(
+                    name + ": " + str(error)[:300]
+                )
 
         raise HTTPException(
             status_code=502,
@@ -357,23 +570,23 @@ def chat(data: ChatRequest):
         )
 
     try:
-        logger.info("Manual provider selected: %s", selected)
-
         reply, model = PROVIDERS[selected](
             message,
-            data.language
+            data.language,
+            news_context
         )
 
         return {
             "reply": reply,
             "provider": selected,
-            "model": model
+            "model": model,
+            "news_mode": bool(news_articles),
+            "sources": news_articles or []
         }
 
     except Exception as error:
         logger.exception(
-            "Manual provider failed: %s",
-            selected
+            "Manual provider failed: %s", selected
         )
 
         raise HTTPException(
