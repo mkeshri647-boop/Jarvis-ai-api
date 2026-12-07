@@ -19,7 +19,7 @@ from pydantic import BaseModel
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("JARVIS")
 
-app = FastAPI(title="JARVIS AI API", version="2.0.0")
+app = FastAPI(title="JARVIS AI API", version="3.0.0")
 
 
 # ---------------- REQUEST MODEL ----------------
@@ -32,7 +32,7 @@ class ChatRequest(BaseModel):
 
 # ---------------- PROVIDER SETTINGS ----------------
 
-PROVIDER_ORDER = ["groq", "gemini", "claude"]
+PROVIDER_ORDER = ["groq", "gemini"]
 
 PROVIDERS = {
     "groq": {
@@ -42,10 +42,6 @@ PROVIDERS = {
     "gemini": {
         "key": "GEMINI_API_KEY",
         "model": os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-    },
-    "claude": {
-        "key": "ANTHROPIC_API_KEY",
-        "model": os.getenv("CLAUDE_MODEL", "claude-sonnet-4-5")
     }
 }
 
@@ -179,7 +175,7 @@ def search_one_category(category):
     request = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 JARVIS-News/2.0"
+            "User-Agent": "Mozilla/5.0 JARVIS-News/3.0"
         }
     )
 
@@ -204,11 +200,9 @@ def search_one_category(category):
 
             published = parse_news_date(pub_date)
 
-            # Date unavailable: reject the article.
             if not published:
                 continue
 
-            # Reject old articles and future dates.
             if published < cutoff or published > now:
                 continue
 
@@ -224,7 +218,6 @@ def search_one_category(category):
                 "url": link
             })
 
-        # Newest articles first.
         articles.sort(
             key=lambda article: article["published_utc"],
             reverse=True
@@ -418,52 +411,6 @@ def ask_gemini(message, language, news_context=None):
     return reply, model
 
 
-# ---------------- CLAUDE ----------------
-
-def ask_claude(message, language, news_context=None):
-    api_key = get_api_key("claude")
-
-    if not api_key:
-        raise Exception("ANTHROPIC_API_KEY is not configured")
-
-    model = PROVIDERS["claude"]["model"]
-
-    system_prompt = get_system_prompt(
-        language,
-        news_mode=news_context is not None
-    )
-
-    if news_context:
-        system_prompt += "\n\n" + news_context
-
-    result = post_json(
-        "https://api.anthropic.com/v1/messages",
-        {
-            "model": model,
-            "max_tokens": 1800,
-            "system": system_prompt,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": message
-                }
-            ]
-        },
-        {
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01"
-        }
-    )
-
-    reply = "".join(
-        block.get("text", "")
-        for block in result.get("content", [])
-        if block.get("type") == "text"
-    )
-
-    return reply, model
-
-
 # ---------------- PROVIDER DISPATCH ----------------
 
 def ask_provider(provider, message, language, news_context=None):
@@ -472,9 +419,6 @@ def ask_provider(provider, message, language, news_context=None):
 
     if provider == "gemini":
         return ask_gemini(message, language, news_context)
-
-    if provider == "claude":
-        return ask_claude(message, language, news_context)
 
     raise Exception("Unknown provider")
 
@@ -485,8 +429,9 @@ def ask_provider(provider, message, language, news_context=None):
 def home():
     return {
         "name": "JARVIS AI API",
-        "version": "2.0.0",
-        "status": "online"
+        "version": "3.0.0",
+        "status": "online",
+        "providers": ["groq", "gemini"]
     }
 
 
@@ -524,10 +469,9 @@ def chat(request: ChatRequest):
     if selected_provider != "auto" and selected_provider not in PROVIDER_ORDER:
         raise HTTPException(
             status_code=400,
-            detail="Invalid provider. Use auto, groq, gemini or claude."
+            detail="Invalid provider. Use auto, groq or gemini."
         )
 
-    # Search news once, then share the same results with every provider.
     news_mode = is_news_request(message)
     articles = []
     news_context = None
@@ -576,5 +520,5 @@ def chat(request: ChatRequest):
             "message": "All selected AI providers failed.",
             "errors": errors
         }
-)
+                                 )
     
